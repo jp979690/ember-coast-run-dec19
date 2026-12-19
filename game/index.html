@@ -3,499 +3,825 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ember Coast Run</title>
+<title>Ember Coast Run — a sunset flight game</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1026; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #fff7e8; }
+  #sky { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #fallback { position: fixed; inset: 0; display: none; place-items: center; text-align: center; padding: 2rem; }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Ember Coast Run: fly a small plane over a sunset coast, threading glowing rings above the runway"></canvas>
-<p id="status" role="status" aria-live="polite"></p>
+<canvas id="sky" width="1280" height="800" aria-label="Ember Coast Run flight game"></canvas>
+<div id="fallback"><p>This flight game needs a browser with canvas enabled.</p></div>
 <script>
 "use strict";
-// Ember Coast Run: a chase-view flight game over a sunset coast.
-// Steer with the arrow keys / WASD or the mouse, Shift for boost,
-// Space to start. Thread the glowing rings, mind the cliffs and the
-// clock, and bring the little plane home down the lit runway.
+/* Ember Coast Run
+   A chase-view flight game over a sunset coast. Thread the glowing
+   rings, mind fuel and hull, then put the little plane down on the
+   far runway. Keyboard and mouse, no network, no libraries. */
 
-const canvas = document.getElementById("game");
+const canvas = document.getElementById("sky");
 const ctx = canvas.getContext("2d");
-const statusEl = document.getElementById("status");
-let W = 0, H = 0, DPR = 1;
-function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
-  W = window.innerWidth; H = window.innerHeight;
-  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-}
-window.addEventListener("resize", resize); resize();
+if (!ctx) document.getElementById("fallback").style.display = "grid";
 
-// Deterministic scenery so screenshots and replays match.
-function mulberry(seed) {
-  return function () {
-    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+const VIEW_W = 1280;
+const VIEW_H = 800;
+const HORIZON = 330;
+const FOCAL = 620;
+const GROUND_Y = 0;
+const COURSE_RING_GAP = 520;
+
+const MISSIONS = [
+  { name: "Dawn Patrol", rings: 8, fuel: 100, wind: 0.25, dusk: 0.15,
+    brief: "Eight rings over a calm coast. Learn the plane, land soft." },
+  { name: "Ember Coast", rings: 12, fuel: 88, wind: 0.55, dusk: 0.45,
+    brief: "Twelve rings, a crosswind off the sea, fuel to spare if you are tidy." },
+  { name: "Night Mail", rings: 16, fuel: 76, wind: 0.9, dusk: 0.8,
+    brief: "Sixteen rings into the dark. Instruments lit, runway lights on." }
+];
+
 const params = new URLSearchParams(location.search);
-const shot = params.get("shot");
-const rng = mulberry(Number(params.get("seed") || 7));
+const shotMode = params.get("shot") || "";
+const demoMode = params.has("demo") || shotMode !== "";
 
-const WORLD = { length: 26000, ringEvery: 1500, firstRing: 1800 };
-const state = {
-  mode: "title",            // title | play | end
-  t: 0, dist: 0, x: 0, alt: 420, vx: 0, vy: 0, bank: 0, pitch: 0,
-  speed: 0, heading: 274, score: 0, rings: 0, hull: 100,
-  timeLeft: 95, shake: 0, message: "", messageT: 0, won: false,
-  keys: {}, mouseX: null, mouseY: null, audio: null,
+let seed = 20261219;
+function rand() {
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed / 2147483648;
+}
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function mixColor(c1, c2, t) {
+  return [Math.round(lerp(c1[0], c2[0], t)),
+          Math.round(lerp(c1[1], c2[1], t)),
+          Math.round(lerp(c1[2], c2[2], t))];
+}
+function css(c, a) {
+  return a === undefined ? "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")"
+                         : "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
+}
+function shoreX(z) { return -190 + Math.sin(z * 0.0016) * 70 + Math.sin(z * 0.00037) * 90; }
+
+const plane = {
+  x: 0, y: 64, z: 0, vx: 0, vy: 0,
+  speed: 0, throttle: 0, bank: 0, pitch: 0, heading: 42
 };
-const rings = [];
-for (let d = WORLD.firstRing, i = 0; d < WORLD.length - 1600; d += WORLD.ringEvery, i++) {
-  rings.push({ dist: d, x: Math.sin(i * 1.7) * 260, alt: 380 + Math.cos(i * 2.3) * 170,
-               r: 120, hit: false, missed: false });
-}
-const peaks = [];
-for (let i = 0; i < 90; i++) {
-  peaks.push({ dist: rng() * WORLD.length, side: i % 2 ? 1 : -1,
-               off: 700 + rng() * 1400, h: 260 + rng() * 620, w: 500 + rng() * 700 });
-}
-const clouds = [];
-for (let i = 0; i < 46; i++) {
-  clouds.push({ dist: rng() * WORLD.length, x: (rng() - 0.5) * 2600,
-                alt: 750 + rng() * 650, s: 90 + rng() * 190 });
-}
-const birds = [];
-for (let i = 0; i < 14; i++) {
-  birds.push({ dist: 900 + rng() * WORLD.length, x: (rng() - 0.5) * 900,
-               alt: 520 + rng() * 420, ph: rng() * 6.28 });
-}
+const game = {
+  screen: "menu", mission: 1, time: 0, score: 0,
+  fuel: 100, hull: 100, ringsHit: 0, ringsMissed: 0,
+  message: "", messageUntil: 0, shake: 0, finishedAt: 0,
+  landed: false, crashed: false, paused: false, muted: false
+};
+let rings = [];
+let turbines = [];
+let clouds = [];
+let birds = [];
+let stars = [];
+let runwayZ = 0;
 
-function reset() {
-  state.mode = "play"; state.t = 0; state.dist = 0; state.x = 0;
-  state.alt = 420; state.vx = 0; state.vy = 0; state.bank = 0;
-  state.pitch = 0; state.speed = 118; state.heading = 274;
-  state.score = 0; state.rings = 0; state.hull = 100;
-  state.timeLeft = 95; state.shake = 0; state.won = false;
-  state.message = "Thread the rings. Home is down the lit runway.";
-  state.messageT = 4;
-  for (const r of rings) { r.hit = false; r.missed = false; }
-  statusEl.textContent = "Flight started. Thread the glowing rings.";
-}
-function endFlight(won, why) {
-  state.mode = "end"; state.won = won; state.message = why;
-  statusEl.textContent = why;
-}
-function beep(freq, dur, gain) {
-  try {
-    if (!state.audio) state.audio = new (window.AudioContext || window.webkitAudioContext)();
-    const a = state.audio, o = a.createOscillator(), g = a.createGain();
-    o.type = "sine"; o.frequency.value = freq;
-    g.gain.setValueAtTime(gain, a.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + dur);
-    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + dur);
-  } catch (e) { /* sound is a garnish, never a requirement */ }
-}
-
-window.addEventListener("keydown", (e) => {
-  state.keys[e.key.toLowerCase()] = true;
-  if (e.key === " " || e.key === "Enter") {
-    if (state.mode !== "play") { reset(); beep(520, 0.18, 0.05); }
-    e.preventDefault();
+function buildCourse(missionIndex) {
+  seed = 20261219 + missionIndex * 7919;
+  const mission = MISSIONS[missionIndex];
+  rings = [];
+  for (let i = 0; i < mission.rings; i++) {
+    rings.push({
+      z: 700 + i * COURSE_RING_GAP,
+      x: Math.round((rand() * 2 - 1) * 105),
+      y: 46 + Math.round(rand() * 78),
+      r: 30 - Math.min(8, i * 0.5),
+      state: "waiting"
+    });
   }
-  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) e.preventDefault();
+  runwayZ = 700 + mission.rings * COURSE_RING_GAP + 650;
+  turbines = [];
+  for (let i = 0; i < 14; i++) {
+    turbines.push({ z: 500 + i * 620 + rand() * 240, side: i % 2 ? 1 : -1,
+                    off: 190 + rand() * 130, phase: rand() * 6.28 });
+  }
+  clouds = [];
+  for (let i = 0; i < 26; i++) {
+    clouds.push({ x: (rand() * 2 - 1) * 900, y: 190 + rand() * 190,
+                  z: rand() * (runwayZ + 1600), s: 0.6 + rand() * 1.5 });
+  }
+  birds = [];
+  for (let i = 0; i < 9; i++) {
+    birds.push({ x: (rand() * 2 - 1) * 260, y: 90 + rand() * 90,
+                 z: 900 + i * 780 + rand() * 300, phase: rand() * 6.28 });
+  }
+  stars = [];
+  for (let i = 0; i < 130; i++) {
+    stars.push({ x: rand() * VIEW_W, y: rand() * 300, r: rand() * 1.6 + 0.4,
+                 tw: rand() * 6.28 });
+  }
+}
+
+function resetFlight(missionIndex) {
+  game.mission = missionIndex;
+  buildCourse(missionIndex);
+  plane.x = 0; plane.y = 26; plane.z = -260;
+  plane.vx = 0; plane.vy = 0; plane.speed = 34;
+  plane.throttle = 0.55; plane.bank = 0; plane.pitch = 0; plane.heading = 42;
+  game.time = 0; game.score = 0;
+  game.fuel = MISSIONS[missionIndex].fuel;
+  game.hull = 100; game.ringsHit = 0; game.ringsMissed = 0;
+  game.message = ""; game.shake = 0;
+  game.landed = false; game.crashed = false; game.paused = false;
+  game.screen = "fly";
+  say(MISSIONS[missionIndex].name + " — thread the rings, then land.", 4);
+}
+function say(text, seconds) {
+  game.message = text;
+  game.messageUntil = game.time + (seconds || 2.5);
+}
+
+const keys = {};
+let mouseSteer = null;
+addEventListener("keydown", (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(e.key.toLowerCase())) e.preventDefault();
+  if (game.screen === "menu") {
+    if (e.key === "1") resetFlight(0);
+    if (e.key === "2") resetFlight(1);
+    if (e.key === "3") resetFlight(2);
+    if (e.key === "Enter" || e.key === " ") resetFlight(game.mission);
+  } else if (game.screen === "end") {
+    if (e.key === "Enter" || e.key.toLowerCase() === "r") resetFlight(game.mission);
+    if (e.key === "Escape") game.screen = "menu";
+  } else {
+    if (e.key.toLowerCase() === "p") game.paused = !game.paused;
+    if (e.key.toLowerCase() === "m") game.muted = !game.muted;
+    if (e.key.toLowerCase() === "r") resetFlight(game.mission);
+    if (e.key === "Escape") game.screen = "menu";
+  }
+  startAudio();
 });
-window.addEventListener("keyup", (e) => { state.keys[e.key.toLowerCase()] = false; });
-canvas.addEventListener("pointermove", (e) => { state.mouseX = e.clientX; state.mouseY = e.clientY; });
+addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener("pointermove", (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouseSteer = {
+    x: ((e.clientX - r.left) / r.width - 0.5) * 2,
+    y: ((e.clientY - r.top) / r.height - 0.5) * 2
+  };
+});
 canvas.addEventListener("pointerdown", () => {
-  if (state.mode !== "play") { reset(); beep(520, 0.18, 0.05); }
+  startAudio();
+  if (game.screen === "menu") resetFlight(game.mission);
+  else if (game.screen === "end") resetFlight(game.mission);
 });
+
+/* ---- sound: a small engine hum and ring chime, made in code ---- */
+let audioCtx = null, engineOsc = null, engineGain = null;
+function startAudio() {
+  if (audioCtx || demoMode) return;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    engineOsc = audioCtx.createOscillator();
+    engineGain = audioCtx.createGain();
+    engineOsc.type = "sawtooth";
+    engineOsc.frequency.value = 62;
+    engineGain.gain.value = 0.0;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = "lowpass"; filter.frequency.value = 420;
+    engineOsc.connect(filter); filter.connect(engineGain);
+    engineGain.connect(audioCtx.destination);
+    engineOsc.start();
+  } catch (err) { audioCtx = null; }
+}
+function chime(good) {
+  if (!audioCtx || game.muted) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = "sine";
+  o.frequency.value = good ? 880 : 196;
+  g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.45);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + 0.5);
+}
+
+function nextRing() {
+  for (const ring of rings) if (ring.state === "waiting") return ring;
+  return null;
+}
 
 function update(dt) {
-  if (state.mode !== "play") return;
-  state.t += dt;
-  const k = state.keys;
-  let steer = 0, climb = 0;
-  if (k["arrowleft"] || k["a"]) steer -= 1;
-  if (k["arrowright"] || k["d"]) steer += 1;
-  if (k["arrowup"] || k["w"]) climb += 1;
-  if (k["arrowdown"] || k["s"]) climb -= 1;
-  if (state.mouseX !== null && steer === 0 && climb === 0) {
-    steer = Math.max(-1, Math.min(1, (state.mouseX - W / 2) / (W * 0.32)));
-    climb = Math.max(-1, Math.min(1, (H * 0.55 - state.mouseY) / (H * 0.32)));
-  }
-  const boost = k["shift"] ? 1.55 : 1;
-  state.speed += ((118 * boost) - state.speed) * Math.min(1, dt * 1.6);
-  state.vx += (steer * 330 - state.vx) * Math.min(1, dt * 3.2);
-  state.vy += (climb * 240 - state.vy) * Math.min(1, dt * 3.0);
-  state.x += state.vx * dt;
-  state.alt += state.vy * dt;
-  state.bank += ((steer * 0.62) - state.bank) * Math.min(1, dt * 5);
-  state.pitch += ((climb * 0.22) - state.pitch) * Math.min(1, dt * 5);
-  state.heading = 274 + Math.round(state.bank * 26);
-  state.dist += state.speed * dt * 2.6;
-  state.timeLeft -= dt;
-  if (state.messageT > 0) state.messageT -= dt;
-  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 2.4);
+  if (game.screen !== "fly" || game.paused) return;
+  game.time += dt;
+  const mission = MISSIONS[game.mission];
 
-  // The coast itself: sea to port, cliffs to starboard, ground below.
-  if (state.alt < 90) {
-    state.alt = 90; state.vy = Math.abs(state.vy) * 0.4;
-    state.hull -= 26 * dt; state.shake = Math.min(1, state.shake + dt * 3);
-    state.message = "Too low! The surf is not a runway."; state.messageT = 2;
+  let rollInput = 0, pitchInput = 0;
+  if (keys["arrowleft"] || keys["a"]) rollInput -= 1;
+  if (keys["arrowright"] || keys["d"]) rollInput += 1;
+  if (keys["arrowup"] || keys["w"]) pitchInput += 1;
+  if (keys["arrowdown"] || keys["s"]) pitchInput -= 1;
+  if (mouseSteer && !demoMode) {
+    rollInput += clamp(mouseSteer.x * 1.4, -1, 1);
+    pitchInput += clamp(-mouseSteer.y * 1.2, -1, 1);
   }
-  if (state.alt > 1250) state.alt = 1250;
-  if (Math.abs(state.x) > 620) {
-    state.x = Math.sign(state.x) * 620;
-    state.hull -= 10 * dt; state.shake = Math.min(1, state.shake + dt * 2);
-    state.message = "Cliff country. Come back over the water."; state.messageT = 2;
+  if (keys["shift"]) plane.throttle = clamp(plane.throttle + dt * 0.55, 0, 1);
+  if (keys["control"] || keys["c"]) plane.throttle = clamp(plane.throttle - dt * 0.55, 0, 1);
+  if (keys[" "]) plane.throttle = clamp(plane.throttle + dt * 0.9, 0, 1);
+
+  if (demoMode) {
+    const target = nextRing();
+    const tx = target ? target.x : 0;
+    const ty = target ? target.y : 18;
+    rollInput = clamp((tx - plane.x) / 55, -1, 1);
+    pitchInput = clamp((ty - plane.y) / 34, -1, 1);
+    plane.throttle = target ? 0.72 : 0.34;
   }
-  for (const r of rings) {
-    if (r.hit || r.missed) continue;
-    if (state.dist >= r.dist) {
-      const dx = state.x - r.x, dy = state.alt - r.alt;
-      if (dx * dx + dy * dy <= r.r * r.r) {
-        r.hit = true; state.rings++;
-        const centred = 1 - Math.sqrt(dx * dx + dy * dy) / r.r;
-        state.score += 100 + Math.round(centred * 100);
-        state.timeLeft += 3;
-        state.message = centred > 0.7 ? "Dead centre. The coast approves." : "Through the ring. +3 seconds.";
-        state.messageT = 2.2; beep(880, 0.16, 0.05); beep(1320, 0.22, 0.04);
+
+  const wind = Math.sin(game.time * 0.55) * mission.wind * 7
+             + Math.sin(game.time * 1.7 + plane.z * 0.002) * mission.wind * 3;
+  plane.bank = lerp(plane.bank, clamp(rollInput, -1, 1) * 0.85, 1 - Math.exp(-dt * 4.2));
+  plane.pitch = lerp(plane.pitch, clamp(pitchInput, -1, 1) * 0.5, 1 - Math.exp(-dt * 3.6));
+
+  const targetSpeed = 16 + plane.throttle * 62 - Math.max(0, plane.pitch) * 17
+                    + Math.max(0, -plane.pitch) * 13;
+  plane.speed = lerp(plane.speed, game.fuel > 0 ? targetSpeed : 24, 1 - Math.exp(-dt * 0.55));
+  const stall = plane.speed < 27;
+  plane.vx = plane.bank * plane.speed * 0.62 + wind;
+  plane.vy = plane.pitch * plane.speed * 0.42 - (stall ? 13 : 1.6);
+  plane.x = clamp(plane.x + plane.vx * dt, -330, 330);
+  plane.y += plane.vy * dt;
+  plane.z += plane.speed * dt * 3.1;
+  plane.heading = 42 + plane.bank * 26;
+  if (plane.y > 240) { plane.y = 240; plane.vy = Math.min(plane.vy, 0); }
+  if (stall && game.time % 1 < dt) say("Stall — nose down, add throttle.", 1.2);
+
+  game.fuel = Math.max(0, game.fuel - dt * (0.32 + plane.throttle * 0.85));
+  if (game.fuel === 0 && game.time % 1 < dt) say("Fuel dry — glide for the runway.", 1.2);
+  game.shake = Math.max(0, game.shake - dt * 2.4);
+
+  for (const ring of rings) {
+    if (ring.state !== "waiting") continue;
+    if (plane.z >= ring.z) {
+      const dx = plane.x - ring.x, dy = plane.y - ring.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= ring.r) {
+        ring.state = "hit"; game.ringsHit++;
+        const centred = Math.round((1 - dist / ring.r) * 120);
+        game.score += 300 + centred;
+        say("Ring " + game.ringsHit + " of " + rings.length + "  +" + (300 + centred), 2.2);
+        chime(true);
       } else {
-        r.missed = true;
-        state.message = "Missed that ring. The next one is already lit.";
-        state.messageT = 2.2; beep(220, 0.2, 0.04);
+        ring.state = "missed"; game.ringsMissed++;
+        say("Ring missed — the next one is lit.", 2.2);
+        chime(false);
       }
     }
   }
-  if (state.hull <= 0) endFlight(false, "The little plane ditched in the surf. The gulls send their regards.");
-  else if (state.timeLeft <= 0) endFlight(false, "Night fell over Ember Coast before you got home.");
-  else if (state.dist >= WORLD.length) {
-    state.score += Math.round(state.hull) * 4 + Math.round(state.timeLeft) * 10;
-    endFlight(true, "Wheels down on the lit runway, home before dark.");
-    beep(660, 0.3, 0.05); beep(990, 0.4, 0.05);
+
+  const overRunway = plane.z > runwayZ - 420 && plane.z < runwayZ + 520
+                     && Math.abs(plane.x) < 34;
+  if (plane.y <= 4) {
+    plane.y = 4;
+    if (overRunway && plane.speed < 46 && Math.abs(plane.vy) < 15) {
+      game.landed = true;
+      game.score += 500 + Math.round(game.fuel * 4) + Math.round(game.hull * 3);
+      finishFlight();
+    } else if (plane.speed >= 46 || Math.abs(plane.vy) >= 15 || !overRunway) {
+      game.hull -= overRunway ? 34 : 55;
+      game.shake = 1;
+      plane.y = 14; plane.vy = 9; plane.speed *= 0.72;
+      say(overRunway ? "Hard arrival — hull " + Math.max(0, Math.round(game.hull)) + "%"
+                     : "Ground strike — climb, climb!", 2.4);
+      chime(false);
+      if (game.hull <= 0) { game.crashed = true; finishFlight(); }
+    }
+  }
+  if (plane.z > runwayZ + 900 && !game.landed) {
+    say("You overflew the field — turning back is not on the chart. R to retry.", 3);
+    game.crashed = true; finishFlight();
+  }
+  if (engineOsc && audioCtx) {
+    engineOsc.frequency.value = 48 + plane.throttle * 74;
+    engineGain.gain.value = game.muted ? 0 : 0.018 + plane.throttle * 0.03;
   }
 }
+function finishFlight() {
+  game.screen = "end";
+  game.finishedAt = game.time;
+  if (engineGain) engineGain.gain.value = 0;
+}
 
-// Project a world point (ahead metres, lateral, altitude) to the screen.
-function project(ahead, lateral, alt) {
-  const rel = Math.max(ahead, 1);
-  const scale = 620 / rel;
-  const horizon = H * 0.52 + state.pitch * H * 0.35;
+/* ---- projection: world (x right, y up, z ahead) to screen ---- */
+function project(wx, wy, wz) {
+  const dz = wz - plane.z;
+  if (dz < 6) return null;
+  const s = FOCAL / dz;
   return {
-    x: W / 2 + (lateral - state.x) * scale - state.bank * rel * 0.10,
-    y: horizon - (alt - state.alt) * scale,
-    s: scale,
+    x: VIEW_W / 2 + (wx - plane.x) * s,
+    y: HORIZON + (plane.y - wy) * s + plane.pitch * 46,
+    s: s, dz: dz
   };
 }
-function poly(points, fill) {
-  ctx.beginPath();
-  ctx.moveTo(points[0][0], points[0][1]);
-  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
-  ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
-}
+function groundPoint(wx, wz) { return project(wx, GROUND_Y, wz); }
 
-function drawSky() {
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, "#2b1b4d"); g.addColorStop(0.38, "#7a2e5e");
-  g.addColorStop(0.55, "#e2603f"); g.addColorStop(0.66, "#f7a54b");
-  g.addColorStop(0.72, "#2e6f7e"); g.addColorStop(1, "#173f52");
-  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-  // Sun, low over the water, with a glitter path.
-  const sunX = W * 0.36 - state.bank * W * 0.05, sunY = H * 0.60;
-  const sg = ctx.createRadialGradient(sunX, sunY, 4, sunX, sunY, H * 0.34);
-  sg.addColorStop(0, "rgba(255,236,170,0.95)");
-  sg.addColorStop(0.18, "rgba(255,178,92,0.55)");
-  sg.addColorStop(1, "rgba(255,140,70,0)");
-  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = "#ffe9a8";
-  ctx.beginPath(); ctx.arc(sunX, sunY, H * 0.055, 0, 6.29); ctx.fill();
-  ctx.fillStyle = "rgba(255,214,140,0.35)";
-  for (let i = 0; i < 26; i++) {
-    const y = H * 0.66 + i * H * 0.013;
-    const wob = Math.sin(state.t * 2 + i * 1.7) * 14;
-    ctx.fillRect(sunX - 30 - i * 4 + wob, y, 60 + i * 8, 2.2);
-  }
-  // Early stars up top.
-  ctx.fillStyle = "rgba(255,255,255,0.75)";
-  const sr = mulberry(99);
-  for (let i = 0; i < 70; i++) {
-    const sx = sr() * W, sy = sr() * H * 0.30;
-    ctx.fillRect(sx, sy, sr() > 0.85 ? 2.4 : 1.3, 1.3);
-  }
-}
-
-function drawWorld() {
-  const horizon = H * 0.52 + state.pitch * H * 0.35;
-  // Distant headlands, two ridges of silhouette.
-  for (const [amp, col, base] of [[0.16, "#4a2350", 0.60], [0.10, "#63305c", 0.64]]) {
-    ctx.beginPath(); ctx.moveTo(0, H * base);
-    for (let x = 0; x <= W; x += 24) {
-      const n = Math.sin(x * 0.004 + state.dist * 0.00012 + amp * 40) * 0.6
-              + Math.sin(x * 0.011 + amp * 90) * 0.4;
-      ctx.lineTo(x, H * base - Math.abs(n) * H * amp - state.bank * (x - W / 2) * 0.04);
-    }
-    ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
-    ctx.fillStyle = col; ctx.fill();
-  }
-  // Sea and shore grid rushing underneath.
-  const step = 260;
-  const start = Math.floor(state.dist / step) * step;
-  for (let d = start + step * 26; d > state.dist; d -= step) {
-    const a = project(d - state.dist, -1500, 0);
-    const b = project(d - state.dist, 1500, 0);
-    const c = project(d - step - state.dist, 1500, 0);
-    const e = project(d - step - state.dist, -1500, 0);
-    const band = Math.floor(d / step) % 2 === 0;
-    poly([[a.x, a.y], [b.x, b.y], [c.x, c.y], [e.x, e.y]],
-         band ? "rgba(23,84,104,0.55)" : "rgba(31,104,124,0.55)");
-  }
-  // The lit runway strip that threads the whole coast home.
-  for (let d = start + step * 26; d > state.dist; d -= step) {
-    const ahead = d - state.dist;
-    const l1 = project(ahead, -95, 0), r1 = project(ahead, 95, 0);
-    const l2 = project(ahead - step, -95, 0), r2 = project(ahead - step, 95, 0);
-    poly([[l1.x, l1.y], [r1.x, r1.y], [r2.x, r2.y], [l2.x, l2.y]], "#33302e");
-    const c1 = project(ahead, 0, 0), c2 = project(ahead - step, 0, 0);
-    ctx.strokeStyle = "rgba(255,240,200,0.85)";
-    ctx.lineWidth = Math.max(1, c1.s * 3);
-    ctx.beginPath(); ctx.moveTo(c1.x, c1.y); ctx.lineTo(c2.x, c2.y); ctx.stroke();
-    for (const side of [-95, 95]) {
-      const p = project(ahead, side, 6);
-      ctx.fillStyle = "#ffd76a";
-      ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1.2, p.s * 4), 0, 6.29); ctx.fill();
+function drawSky(dusk) {
+  const top = mixColor([58, 74, 138], [16, 18, 48], dusk);
+  const mid = mixColor([238, 138, 92], [112, 54, 96], dusk);
+  const low = mixColor([255, 196, 116], [214, 104, 84], dusk);
+  const grad = ctx.createLinearGradient(0, 0, 0, HORIZON + 90);
+  grad.addColorStop(0, css(top));
+  grad.addColorStop(0.58, css(mid));
+  grad.addColorStop(1, css(low));
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  if (dusk > 0.3) {
+    for (const star of stars) {
+      ctx.fillStyle = "rgba(255,250,230," + (0.25 + 0.55 * Math.abs(Math.sin(game.time + star.tw))) * dusk + ")";
+      ctx.beginPath(); ctx.arc(star.x, star.y, star.r, 0, 6.29); ctx.fill();
     }
   }
-  // Cliffs and peaks either side.
-  const sorted = peaks.slice().sort((p, q) => q.dist - p.dist);
-  for (const p of sorted) {
-    const ahead = p.dist - state.dist;
-    if (ahead < -300 || ahead > 9000) continue;
-    const base = project(ahead, p.side * p.off, 0);
-    const top = project(ahead, p.side * p.off, p.h);
-    const half = p.w * base.s * 0.5;
-    poly([[base.x - half, base.y], [top.x, top.y], [base.x + half, base.y]],
-         p.side > 0 ? "#3d2340" : "#4c2a4a");
-    poly([[top.x - half * 0.22, top.y + (base.y - top.y) * 0.22], [top.x, top.y],
-          [top.x + half * 0.22, top.y + (base.y - top.y) * 0.22]], "#f2d8c9");
-  }
-  // Clouds drifting past at altitude.
-  for (const c of clouds) {
-    const ahead = c.dist - state.dist;
-    if (ahead < 60 || ahead > 8000) continue;
-    const p = project(ahead, c.x, c.alt);
-    const s = c.s * p.s;
-    ctx.fillStyle = "rgba(255,196,168,0.5)";
-    for (const [ox, oy, rr] of [[0, 0, 1], [-0.8, 0.16, 0.7], [0.8, 0.14, 0.75], [0.2, -0.3, 0.6]]) {
+  const sunX = VIEW_W * 0.68 - plane.bank * 60;
+  const sunY = HORIZON - 58 + dusk * 34;
+  const glow = ctx.createRadialGradient(sunX, sunY, 4, sunX, sunY, 190);
+  glow.addColorStop(0, "rgba(255,226,160,0.95)");
+  glow.addColorStop(0.25, "rgba(255,166,88,0.55)");
+  glow.addColorStop(1, "rgba(255,140,80,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(sunX - 200, sunY - 200, 400, 400);
+  ctx.fillStyle = "#ffe9b8";
+  ctx.beginPath(); ctx.arc(sunX, sunY, 34, 0, 6.29); ctx.fill();
+}
+
+function drawGround(dusk) {
+  ctx.fillStyle = css(mixColor([34, 92, 116], [20, 40, 78], dusk));
+  ctx.fillRect(0, HORIZON, VIEW_W, VIEW_H - HORIZON);
+  const segLen = 130, segs = 30;
+  const startSeg = Math.floor(plane.z / segLen);
+  for (let i = segs; i >= 0; i--) {
+    const z0 = (startSeg + i) * segLen;
+    const z1 = z0 + segLen;
+    const shade = (startSeg + i) % 2 === 0 ? 1 : 0.88;
+    const sea = mixColor([38, 104, 128], [22, 44, 84], dusk);
+    const sand = mixColor([232, 190, 128], [150, 104, 88], dusk);
+    const grass = mixColor([96, 128, 70], [44, 62, 52], dusk);
+    const cliff = mixColor([126, 96, 72], [70, 52, 58], dusk);
+    const bands = [
+      [-1500, shoreX(z0) - 18, sea], [shoreX(z0) - 18, shoreX(z0) + 16, sand],
+      [shoreX(z0) + 16, shoreX(z0) + 360, grass], [shoreX(z0) + 360, 1500, cliff]
+    ];
+    for (const band of bands) {
+      const a = groundPoint(band[0], z1), b = groundPoint(band[1], z1);
+      const c = groundPoint(band[1], z0), d = groundPoint(band[0], z0);
+      if (!a || !b || !c || !d) continue;
+      ctx.fillStyle = css(mixColor(band[2], [0, 0, 0], 1 - shade));
       ctx.beginPath();
-      ctx.ellipse(p.x + ox * s, p.y + oy * s * 0.4, s * rr, s * rr * 0.36, 0, 0, 6.29);
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+      ctx.lineTo(c.x, c.y); ctx.lineTo(d.x, d.y);
+      ctx.closePath(); ctx.fill();
+    }
+    if ((startSeg + i) % 3 === 0) {
+      const foamA = groundPoint(shoreX(z0) - 52, z0);
+      const foamB = groundPoint(shoreX(z1) - 52, z1);
+      if (foamA && foamB) {
+        ctx.strokeStyle = "rgba(255,244,220,0.5)";
+        ctx.lineWidth = Math.max(1, foamA.s * 2.2);
+        ctx.beginPath(); ctx.moveTo(foamA.x, foamA.y); ctx.lineTo(foamB.x, foamB.y); ctx.stroke();
+      }
+    }
+  }
+  drawRunway(dusk);
+}
+
+function drawRunway(dusk) {
+  const zStart = runwayZ - 420, zEnd = runwayZ + 520;
+  if (plane.z < zStart - 3200) return;
+  const corners = [groundPoint(-34, zEnd), groundPoint(34, zEnd),
+                   groundPoint(34, zStart), groundPoint(-34, zStart)];
+  if (corners.some((p) => !p)) return;
+  ctx.fillStyle = css(mixColor([58, 58, 66], [34, 34, 44], dusk));
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  for (let i = 1; i < 4; i++) ctx.lineTo(corners[i].x, corners[i].y);
+  ctx.closePath(); ctx.fill();
+  for (let z = zStart + 40; z < zEnd - 30; z += 92) {
+    const a = groundPoint(-3, z), b = groundPoint(3, z), c = groundPoint(3, z + 46), d = groundPoint(-3, z + 46);
+    if (!a || !b || !c || !d) continue;
+    ctx.fillStyle = "rgba(255,248,226,0.92)";
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.lineTo(d.x, d.y);
+    ctx.closePath(); ctx.fill();
+  }
+  for (let z = zStart; z <= zEnd; z += 130) {
+    for (const side of [-40, 40]) {
+      const p = groundPoint(side, z);
+      if (!p) continue;
+      const blink = 0.65 + 0.35 * Math.sin(game.time * 4 + z * 0.01);
+      ctx.fillStyle = "rgba(255,214,120," + blink + ")";
+      ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1.6, p.s * 3.4), 0, 6.29); ctx.fill();
+    }
+  }
+  /* PAPI-style approach lights: white when high, red when low. */
+  for (let i = 0; i < 4; i++) {
+    const p = project(-58 + i * 9, 7, zStart - 30);
+    if (!p) continue;
+    const onGlide = plane.y > 16 + i * 7;
+    ctx.fillStyle = onGlide ? "rgba(255,250,235,0.98)" : "rgba(255,84,66,0.98)";
+    ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(2, p.s * 4.2), 0, 6.29); ctx.fill();
+  }
+  const label = project(0, 26, runwayZ - 420);
+  if (label && label.dz < 2400) {
+    ctx.fillStyle = "rgba(255,240,210,0.95)";
+    ctx.font = "700 " + Math.max(13, label.s * 22) + "px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("EMBER FIELD 09", label.x, label.y);
+  }
+}
+
+function drawScenery(dusk) {
+  for (const cloud of clouds) {
+    let wz = cloud.z;
+    while (wz < plane.z - 200) wz += runwayZ + 1800;
+    const p = project(cloud.x, cloud.y, wz);
+    if (!p || p.dz > 5200) continue;
+    const w = 190 * cloud.s * p.s, h = 34 * cloud.s * p.s;
+    if (w < 4) continue;
+    ctx.fillStyle = "rgba(255,214,190," + (0.34 - dusk * 0.14) + ")";
+    for (const puff of [[0, 0, 1], [-0.55, 0.16, 0.66], [0.55, 0.14, 0.72], [0.12, -0.3, 0.6]]) {
+      ctx.beginPath();
+      ctx.ellipse(p.x + puff[0] * w, p.y + puff[1] * h, w * 0.52 * puff[2], h * puff[2], 0, 0, 6.29);
       ctx.fill();
     }
   }
-  // Gulls, because the coast insists.
-  ctx.strokeStyle = "rgba(40,24,48,0.8)"; ctx.lineWidth = 2;
-  for (const b of birds) {
-    const ahead = b.dist - state.dist;
-    if (ahead < 80 || ahead > 4200) continue;
-    const p = project(ahead, b.x + Math.sin(state.t + b.ph) * 40, b.alt);
-    const flap = Math.sin(state.t * 7 + b.ph) * 6 * p.s * 3;
-    const w = Math.max(3, 26 * p.s);
-    ctx.beginPath();
-    ctx.moveTo(p.x - w, p.y + flap); ctx.quadraticCurveTo(p.x, p.y - w * 0.3, p.x + w, p.y + flap);
-    ctx.stroke();
-  }
-  // The rings: gold ahead, green when threaded, grey when missed.
-  for (const r of rings) {
-    const ahead = r.dist - state.dist;
-    if (ahead < 120 || ahead > 9500) continue;
-    const p = project(Math.max(ahead, 30), r.x, r.alt);
-    const rad = Math.max(4, r.r * p.s);
-    ctx.lineWidth = Math.max(2, rad * 0.07);
-    ctx.strokeStyle = r.hit ? "#7dff9a" : r.missed ? "rgba(160,160,170,0.5)" : "#ffd76a";
-    ctx.shadowColor = r.hit ? "#7dff9a" : "#ffb347";
-    ctx.shadowBlur = r.missed ? 0 : 18;
-    ctx.beginPath(); ctx.arc(p.x, p.y, rad, 0, 6.29); ctx.stroke();
-    ctx.shadowBlur = 0;
-    if (!r.hit && !r.missed && ahead > 0 && ahead < 2600) {
-      ctx.fillStyle = "rgba(255,240,200,0.9)";
-      ctx.font = "600 " + Math.max(11, rad * 0.22) + "px system-ui, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(Math.round(ahead) + " m", p.x, p.y - rad - 8);
+  for (const t of turbines) {
+    const wx = shoreX(t.z) + t.side * t.off + 260;
+    const base = groundPoint(wx, t.z);
+    const top = project(wx, 92, t.z);
+    if (!base || !top || base.dz > 3600) continue;
+    ctx.strokeStyle = "rgba(240,238,232,0.9)";
+    ctx.lineWidth = Math.max(1, base.s * 3);
+    ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.lineTo(top.x, top.y); ctx.stroke();
+    const blade = 30 * top.s;
+    for (let i = 0; i < 3; i++) {
+      const a = game.time * 1.8 + t.phase + i * 2.094;
+      ctx.beginPath(); ctx.moveTo(top.x, top.y);
+      ctx.lineTo(top.x + Math.cos(a) * blade, top.y + Math.sin(a) * blade); ctx.stroke();
     }
   }
-  void horizon;
+  const lightZ = 1900;
+  const lb = groundPoint(shoreX(lightZ) - 12, lightZ);
+  const lt = project(shoreX(lightZ) - 12, 74, lightZ);
+  if (lb && lt && lb.dz < 4200) {
+    ctx.fillStyle = "#f4ead8";
+    ctx.beginPath();
+    ctx.moveTo(lb.x - 7 * lb.s, lb.y); ctx.lineTo(lt.x - 4 * lt.s, lt.y);
+    ctx.lineTo(lt.x + 4 * lt.s, lt.y); ctx.lineTo(lb.x + 7 * lb.s, lb.y);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#c84b3c";
+    ctx.fillRect(lt.x - 5 * lt.s, lt.y - 7 * lt.s, 10 * lt.s, 7 * lt.s);
+    const beam = 0.5 + 0.5 * Math.sin(game.time * 1.4);
+    ctx.fillStyle = "rgba(255,236,170," + (0.05 + beam * 0.09) + ")";
+    ctx.beginPath();
+    ctx.moveTo(lt.x, lt.y - 4 * lt.s);
+    ctx.lineTo(lt.x - 150 * lt.s, lt.y - 16 * lt.s);
+    ctx.lineTo(lt.x - 150 * lt.s, lt.y + 18 * lt.s);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.strokeStyle = "rgba(40,30,44,0.85)";
+  for (const bird of birds) {
+    const p = project(bird.x + Math.sin(game.time + bird.phase) * 18, bird.y, bird.z);
+    if (!p || p.dz > 2600 || p.dz < 60) continue;
+    const flap = Math.sin(game.time * 7 + bird.phase) * 5 * p.s;
+    ctx.lineWidth = Math.max(1, p.s * 1.6);
+    ctx.beginPath();
+    ctx.moveTo(p.x - 9 * p.s, p.y + flap);
+    ctx.quadraticCurveTo(p.x, p.y - 4 * p.s, p.x + 9 * p.s, p.y + flap);
+    ctx.stroke();
+  }
+}
+
+function drawRings() {
+  const sorted = rings.slice().sort((a, b) => b.z - a.z);
+  const target = nextRing();
+  for (const ring of sorted) {
+    const p = project(ring.x, ring.y, ring.z);
+    if (!p || p.dz > 3400 || p.dz < 170) continue;
+    const radius = ring.r * p.s;
+    if (radius < 3) continue;
+    const isTarget = ring === target;
+    const pulse = isTarget ? 0.75 + 0.25 * Math.sin(game.time * 5) : 0.55;
+    let colour = "rgba(255,196,84," + pulse + ")";
+    if (ring.state === "hit") colour = "rgba(120,255,170,0.75)";
+    if (ring.state === "missed") colour = "rgba(255,110,100,0.5)";
+    if (isTarget) {
+      ctx.strokeStyle = "rgba(255,220,150,0.35)";
+      ctx.lineWidth = Math.max(2, radius * 0.3);
+      ctx.beginPath(); ctx.arc(p.x, p.y, radius * 1.14, 0, 6.29); ctx.stroke();
+    }
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = Math.max(2.5, radius * 0.13);
+    ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, 6.29); ctx.stroke();
+    ctx.fillStyle = colour;
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4 + game.time * (isTarget ? 0.7 : 0.15);
+      ctx.beginPath();
+      ctx.arc(p.x + Math.cos(a) * radius, p.y + Math.sin(a) * radius,
+              Math.max(1.6, radius * 0.055), 0, 6.29);
+      ctx.fill();
+    }
+    if (isTarget && p.dz > 130) {
+      ctx.fillStyle = "rgba(255,240,210,0.95)";
+      ctx.font = "700 " + Math.max(13, radius * 0.34) + "px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(Math.round(p.dz / 10) + " m", p.x, p.y - radius - 12);
+    }
+  }
 }
 
 function drawPlane() {
-  const cx = W / 2, cy = H * 0.72 + Math.sin(state.t * 2.2) * 4;
-  const s = Math.min(W, H) / 620;
+  const cx = VIEW_W / 2 + plane.bank * 26;
+  const cy = VIEW_H * 0.66 - plane.pitch * 54;
+  const shadow = groundPoint(plane.x, plane.z + 130);
+  if (shadow && plane.y < 190) {
+    ctx.fillStyle = "rgba(20,16,30," + clamp(0.34 - plane.y * 0.0014, 0.05, 0.34) + ")";
+    ctx.beginPath();
+    ctx.ellipse(shadow.x, shadow.y, Math.min(150, 34 * shadow.s), Math.min(20, 5 * shadow.s), 0, 0, 6.29);
+    ctx.fill();
+  }
   ctx.save();
   ctx.translate(cx, cy);
-  ctx.rotate(state.bank * 0.85);
-  ctx.scale(s, s);
-  // Propeller blur and spinner.
-  ctx.fillStyle = "rgba(240,240,255,0.20)";
-  ctx.beginPath(); ctx.ellipse(0, -6, 128, 15, 0, 0, 6.29); ctx.fill();
-  // Wings with lit tips.
-  poly([[-235, 26], [-52, -6], [52, -6], [235, 26], [228, 46], [40, 20], [-40, 20], [-228, 46]], "#c8433c");
-  poly([[-235, 26], [-196, 18], [-196, 38], [-228, 46]], "#ffd76a");
-  poly([[235, 26], [196, 18], [196, 38], [228, 46]], "#ffd76a");
-  // Tail.
-  poly([[-74, 96], [0, 66], [74, 96], [66, 112], [0, 90], [-66, 112]], "#a93430");
-  // Fuselage.
-  const fg = ctx.createLinearGradient(0, -70, 0, 110);
-  fg.addColorStop(0, "#f6e3c8"); fg.addColorStop(0.55, "#e8b07d"); fg.addColorStop(1, "#b96a44");
-  ctx.fillStyle = fg;
+  ctx.rotate(plane.bank * 0.62);
+  const wingY = 16, wingSpan = 252;
+  ctx.fillStyle = "#8c2f2a";
   ctx.beginPath();
-  ctx.moveTo(0, -78);
-  ctx.bezierCurveTo(30, -70, 38, -20, 34, 40);
-  ctx.bezierCurveTo(30, 88, 14, 112, 0, 114);
-  ctx.bezierCurveTo(-14, 112, -30, 88, -34, 40);
-  ctx.bezierCurveTo(-38, -20, -30, -70, 0, -78);
-  ctx.fill();
-  // Canopy glass catching the sunset.
-  const cg = ctx.createLinearGradient(0, -58, 0, 6);
-  cg.addColorStop(0, "#ffe6b0"); cg.addColorStop(0.5, "#7fb6c9"); cg.addColorStop(1, "#2c5a72");
-  ctx.fillStyle = cg;
-  ctx.beginPath();
-  ctx.moveTo(0, -58);
-  ctx.bezierCurveTo(20, -52, 24, -18, 20, 4);
-  ctx.lineTo(-20, 4);
-  ctx.bezierCurveTo(-24, -18, -20, -52, 0, -58);
-  ctx.fill();
-  ctx.fillStyle = "rgba(255,255,255,0.55)";
-  ctx.beginPath(); ctx.ellipse(-8, -34, 5, 15, 0.25, 0, 6.29); ctx.fill();
-  // Stripe, spinner, nav lights.
-  ctx.fillStyle = "#8c2f2c"; ctx.fillRect(-33, 34, 66, 9);
-  ctx.fillStyle = "#33302e";
-  ctx.beginPath(); ctx.arc(0, -76, 11, 0, 6.29); ctx.fill();
+  ctx.moveTo(-wingSpan, wingY + 22); ctx.lineTo(-46, wingY - 8);
+  ctx.lineTo(46, wingY - 8); ctx.lineTo(wingSpan, wingY + 22);
+  ctx.lineTo(wingSpan - 26, wingY + 40); ctx.lineTo(-wingSpan + 26, wingY + 40);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#e8dcc4";
+  ctx.fillRect(-wingSpan + 18, wingY + 18, 64, 9);
+  ctx.fillRect(wingSpan - 82, wingY + 18, 64, 9);
   ctx.fillStyle = "#ff5a4e";
-  ctx.beginPath(); ctx.arc(-232, 34, 6, 0, 6.29); ctx.fill();
-  ctx.fillStyle = "#5aff8a";
-  ctx.beginPath(); ctx.arc(232, 34, 6, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(-wingSpan + 4, wingY + 28, 6, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#62ff9a";
+  ctx.beginPath(); ctx.arc(wingSpan - 4, wingY + 28, 6, 0, 6.29); ctx.fill();
+  const body = ctx.createLinearGradient(0, -64, 0, 86);
+  body.addColorStop(0, "#f2e4c8"); body.addColorStop(0.55, "#c8452f"); body.addColorStop(1, "#7e2a24");
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.moveTo(0, -72);
+  ctx.bezierCurveTo(30, -48, 36, 6, 24, 58);
+  ctx.bezierCurveTo(16, 86, -16, 86, -24, 58);
+  ctx.bezierCurveTo(-36, 6, -30, -48, 0, -72);
+  ctx.fill();
+  ctx.fillStyle = "#20344e";
+  ctx.beginPath(); ctx.ellipse(0, -22, 19, 30, 0, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "rgba(190,226,255,0.75)";
+  ctx.beginPath(); ctx.ellipse(-6, -34, 7, 15, -0.35, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#8c2f2a";
+  ctx.beginPath();
+  ctx.moveTo(-72, 72); ctx.lineTo(0, 52); ctx.lineTo(72, 72);
+  ctx.lineTo(58, 88); ctx.lineTo(-58, 88); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(-7, 58); ctx.lineTo(0, 18); ctx.lineTo(9, 58); ctx.lineTo(4, 88); ctx.lineTo(-4, 88);
+  ctx.closePath(); ctx.fill();
+  const propBlur = 0.16 + plane.throttle * 0.2;
+  ctx.strokeStyle = "rgba(240,235,225," + propBlur + ")";
+  ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.ellipse(0, -74, 58, 11, 0, 0, 6.29); ctx.stroke();
+  ctx.fillStyle = "#2b2430";
+  ctx.beginPath(); ctx.arc(0, -74, 8, 0, 6.29); ctx.fill();
   ctx.restore();
 }
 
-function gauge(x, y, r, label, value, frac, colour) {
-  ctx.fillStyle = "rgba(16,10,28,0.62)";
-  ctx.beginPath(); ctx.arc(x, y, r, 0, 6.29); ctx.fill();
-  ctx.strokeStyle = "rgba(255,220,170,0.5)"; ctx.lineWidth = 1.5; ctx.stroke();
-  ctx.strokeStyle = colour; ctx.lineWidth = 4;
-  ctx.beginPath(); ctx.arc(x, y, r - 5, Math.PI * 0.75, Math.PI * (0.75 + 1.5 * Math.max(0, Math.min(1, frac)))); ctx.stroke();
-  ctx.fillStyle = "#fff3da"; ctx.textAlign = "center";
-  ctx.font = "700 " + Math.round(r * 0.42) + "px system-ui, sans-serif";
-  ctx.fillText(value, x, y + r * 0.14);
-  ctx.font = "600 " + Math.round(r * 0.24) + "px system-ui, sans-serif";
-  ctx.fillStyle = "rgba(255,230,190,0.85)";
-  ctx.fillText(label, x, y + r * 0.52);
+function panel(x, y, w, h) {
+  ctx.fillStyle = "rgba(18,16,34,0.66)";
+  ctx.strokeStyle = "rgba(255,214,150,0.55)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); ctx.stroke();
 }
-
+function bar(x, y, w, frac, colour, label) {
+  ctx.fillStyle = "rgba(255,255,255,0.16)";
+  ctx.beginPath(); ctx.roundRect(x, y, w, 13, 6); ctx.fill();
+  ctx.fillStyle = colour;
+  ctx.beginPath(); ctx.roundRect(x, y, Math.max(0, w * clamp(frac, 0, 1)), 13, 6); ctx.fill();
+  ctx.fillStyle = "#fff3da";
+  ctx.font = "700 13px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(label, x, y - 6);
+}
 function drawHud() {
-  const pad = 22, r = Math.max(38, Math.min(58, W * 0.045));
-  gauge(pad + r, H - pad - r, r, "ALT m", String(Math.round(state.alt)), state.alt / 1250, "#ffd76a");
-  gauge(pad + r * 3 + 14, H - pad - r, r, "SPEED kt", String(Math.round(state.speed)), state.speed / 190, "#7fd8ff");
-  gauge(pad + r * 5 + 28, H - pad - r, r, "HDG", String(((state.heading % 360) + 360) % 360).padStart(3, "0") + "°",
-        (((state.heading % 360) + 360) % 360) / 360, "#ffb3d9");
-  // Top bar: score, rings, hull, clock, distance home.
-  ctx.fillStyle = "rgba(16,10,28,0.55)";
-  ctx.fillRect(0, 0, W, 52);
-  ctx.fillStyle = "#fff3da"; ctx.textAlign = "left";
-  ctx.font = "700 19px system-ui, sans-serif";
-  ctx.fillText("EMBER COAST RUN", 18, 33);
-  ctx.font = "600 17px system-ui, sans-serif";
-  const home = Math.max(0, Math.round((WORLD.length - state.dist) / 100) / 10);
-  const items = [
-    "Score " + state.score,
-    "Rings " + state.rings + "/" + rings.length,
-    "Hull " + Math.max(0, Math.round(state.hull)) + "%",
-    "Light " + Math.max(0, Math.ceil(state.timeLeft)) + "s",
-    "Home " + home.toFixed(1) + " km",
-  ];
-  let ix = W - 18;
-  ctx.textAlign = "right";
-  for (let i = items.length - 1; i >= 0; i--) {
-    ctx.fillText(items[i], ix, 33);
-    ix -= ctx.measureText(items[i]).width + 30;
+  panel(22, 20, 300, 148);
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#ffd98f";
+  ctx.font = "800 17px system-ui, sans-serif";
+  ctx.fillText(MISSIONS[game.mission].name.toUpperCase(), 42, 50);
+  ctx.fillStyle = "#fff7e8";
+  ctx.font = "700 30px ui-monospace, monospace";
+  ctx.fillText("ALT " + String(Math.round(plane.y * 12)).padStart(4, "0") + " ft", 42, 90);
+  ctx.fillText("SPD " + String(Math.round(plane.speed * 2.1)).padStart(3, "0") + " kt", 42, 126);
+  ctx.font = "700 19px ui-monospace, monospace";
+  ctx.fillStyle = "#bfe3ff";
+  ctx.fillText("HDG " + String(Math.round((plane.heading + 360) % 360)).padStart(3, "0") + "°", 42, 154);
+
+  panel(VIEW_W - 322, 20, 300, 148);
+  bar(VIEW_W - 298, 58, 252, game.fuel / 100, game.fuel < 22 ? "#ff6a55" : "#ffc454",
+      "FUEL " + Math.round(game.fuel) + "%");
+  bar(VIEW_W - 298, 104, 252, game.hull / 100, game.hull < 35 ? "#ff6a55" : "#7ee2a0",
+      "HULL " + Math.max(0, Math.round(game.hull)) + "%");
+  ctx.fillStyle = "#fff7e8";
+  ctx.font = "800 22px system-ui, sans-serif";
+  ctx.fillText("SCORE " + game.score, VIEW_W - 298, 150);
+  ctx.font = "700 17px system-ui, sans-serif";
+  ctx.fillStyle = "#ffd98f";
+  ctx.fillText("RINGS " + game.ringsHit + " / " + rings.length, VIEW_W - 150, 150);
+
+  const cx = VIEW_W / 2;
+  panel(cx - 210, 18, 420, 44);
+  ctx.font = "700 16px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  for (let d = -60; d <= 60; d += 15) {
+    const hdg = Math.round(((plane.heading + d) % 360 + 360) % 360);
+    const x = cx + d * 3.1;
+    ctx.fillStyle = d === 0 ? "#ffd98f" : "rgba(255,247,232,0.75)";
+    ctx.fillText(String(hdg).padStart(3, "0"), x, 47);
   }
-  if (state.messageT > 0 && state.mode === "play") {
+  ctx.fillStyle = "#ffd98f";
+  ctx.beginPath(); ctx.moveTo(cx - 8, 64); ctx.lineTo(cx + 8, 64); ctx.lineTo(cx, 74); ctx.closePath(); ctx.fill();
+
+  ctx.strokeStyle = "rgba(255,240,210,0.8)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, VIEW_H * 0.44, 26, 0, 6.29); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx - 44, VIEW_H * 0.44); ctx.lineTo(cx - 16, VIEW_H * 0.44);
+  ctx.moveTo(cx + 16, VIEW_H * 0.44); ctx.lineTo(cx + 44, VIEW_H * 0.44);
+  ctx.stroke();
+
+  const target = nextRing();
+  if (target) {
+    const dx = target.x - plane.x, dy = target.y - plane.y;
+    if (Math.abs(dx) > 26 || Math.abs(dy) > 22) {
+      const a = Math.atan2(-dy, dx);
+      const ax = cx + Math.cos(a) * 92, ay = VIEW_H * 0.44 + Math.sin(a) * 92;
+      ctx.save(); ctx.translate(ax, ay); ctx.rotate(a);
+      ctx.fillStyle = "#ffc454";
+      ctx.beginPath(); ctx.moveTo(16, 0); ctx.lineTo(-10, -10); ctx.lineTo(-4, 0); ctx.lineTo(-10, 10);
+      ctx.closePath(); ctx.fill(); ctx.restore();
+    }
+  } else if (game.screen === "fly") {
+    ctx.fillStyle = "#bfffc9";
+    ctx.font = "800 21px system-ui, sans-serif";
     ctx.textAlign = "center";
+    ctx.fillText("RINGS DONE — LAND AT EMBER FIELD 09", cx, 104);
+  }
+
+  panel(22, VIEW_H - 64, 560, 44);
+  ctx.fillStyle = "rgba(255,247,232,0.92)";
+  ctx.font = "600 16px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("Arrows / WASD / mouse steer · Shift throttle · C cut · P pause · M mute · R retry", 40, VIEW_H - 36);
+  panel(VIEW_W - 252, VIEW_H - 64, 230, 44);
+  ctx.fillStyle = "rgba(255,247,232,0.92)";
+  ctx.fillText("THROTTLE " + Math.round(plane.throttle * 100) + "%", VIEW_W - 232, VIEW_H - 36);
+
+  if (game.message && game.time < game.messageUntil) {
+    ctx.font = "800 27px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(20,14,30,0.55)";
+    const w = ctx.measureText(game.message).width + 44;
+    ctx.beginPath(); ctx.roundRect(cx - w / 2, 128, w, 46, 14); ctx.fill();
+    ctx.fillStyle = "#ffe9b8";
+    ctx.fillText(game.message, cx, 160);
+  }
+  if (game.fuel < 22 && Math.sin(game.time * 6) > 0) {
+    ctx.fillStyle = "#ff8a70";
+    ctx.font = "900 21px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("LOW FUEL", cx, 196);
+  }
+  if (game.paused) {
+    ctx.fillStyle = "rgba(12,10,26,0.55)"; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = "#fff7e8"; ctx.font = "900 54px system-ui, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("PAUSED", cx, VIEW_H / 2);
     ctx.font = "600 21px system-ui, sans-serif";
-    ctx.fillStyle = "rgba(16,10,28,0.55)";
-    const mw = ctx.measureText(state.message).width + 36;
-    ctx.fillRect(W / 2 - mw / 2, 66, mw, 38);
-    ctx.fillStyle = "#ffe9bd";
-    ctx.fillText(state.message, W / 2, 91);
+    ctx.fillText("P to fly on", cx, VIEW_H / 2 + 42);
   }
 }
 
-function drawTitle() {
-  ctx.fillStyle = "rgba(20,10,34,0.42)"; ctx.fillRect(0, 0, W, H);
+function drawMenu() {
+  drawWorld(MISSIONS[game.mission].dusk);
+  ctx.fillStyle = "rgba(16,12,32,0.42)";
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   ctx.textAlign = "center";
-  ctx.fillStyle = "#ffe9bd";
-  ctx.font = "800 " + Math.min(76, W * 0.075) + "px Georgia, serif";
-  ctx.fillText("Ember Coast Run", W / 2, H * 0.30);
-  ctx.font = "500 " + Math.min(23, W * 0.026) + "px system-ui, sans-serif";
-  ctx.fillStyle = "#fff3da";
-  const lines = [
-    "One little plane, one sunset, and a coast full of golden rings.",
-    "Thread the rings to buy back the light, keep off the cliffs,",
-    "and bring her home down the lit runway before dark.",
-    "",
-    "Arrow keys / WASD or mouse to steer and climb · Shift to boost",
-    "Press Space or click to take off",
-  ];
-  lines.forEach((line, i) => ctx.fillText(line, W / 2, H * 0.40 + i * 34));
+  ctx.fillStyle = "#ffd98f";
+  ctx.font = "900 82px Georgia, serif";
+  ctx.fillText("EMBER COAST RUN", VIEW_W / 2, 168);
+  ctx.fillStyle = "#fff7e8";
+  ctx.font = "600 25px system-ui, sans-serif";
+  ctx.fillText("Thread the sunset rings. Mind the fuel. Land at Ember Field.", VIEW_W / 2, 212);
+  MISSIONS.forEach((mission, i) => {
+    const x = 190 + i * 310, y = 268;
+    panel(x, y, 280, 196);
+    ctx.fillStyle = i === game.mission ? "#ffd98f" : "#fff7e8";
+    ctx.font = "900 27px system-ui, sans-serif";
+    ctx.fillText((i + 1) + " · " + mission.name, x + 140, y + 48);
+    ctx.font = "600 18px system-ui, sans-serif";
+    ctx.fillStyle = "rgba(255,247,232,0.92)";
+    const words = mission.brief.split(" ");
+    let line = "", ly = y + 86;
+    for (const word of words) {
+      if ((line + " " + word).length > 27) { ctx.fillText(line, x + 140, ly); ly += 25; line = word; }
+      else line = line ? line + " " + word : word;
+    }
+    if (line) ctx.fillText(line, x + 140, ly);
+    ctx.fillStyle = "#bfe3ff";
+    ctx.font = "700 17px ui-monospace, monospace";
+    ctx.fillText(mission.rings + " rings · fuel " + mission.fuel + "%", x + 140, y + 172);
+  });
+  ctx.fillStyle = "#fff7e8";
+  ctx.font = "800 24px system-ui, sans-serif";
+  ctx.fillText("Press 1, 2 or 3 — or click to fly " + MISSIONS[game.mission].name, VIEW_W / 2, 540);
+  ctx.font = "600 19px system-ui, sans-serif";
+  ctx.fillStyle = "rgba(255,247,232,0.9)";
+  ctx.fillText("Arrows / WASD / mouse steer · Shift throttle up · C throttle down · Space boost", VIEW_W / 2, 584);
+  ctx.fillText("A centred ring pays more. A soft landing pays most of all.", VIEW_W / 2, 618);
 }
+
 function drawEnd() {
-  ctx.fillStyle = "rgba(20,10,34,0.55)"; ctx.fillRect(0, 0, W, H);
-  ctx.textAlign = "center";
-  ctx.fillStyle = state.won ? "#ffe9bd" : "#ffb3a8";
-  ctx.font = "800 " + Math.min(64, W * 0.065) + "px Georgia, serif";
-  ctx.fillText(state.won ? "Home Before Dark" : "The Coast Keeps You", W / 2, H * 0.34);
-  ctx.font = "500 22px system-ui, sans-serif";
-  ctx.fillStyle = "#fff3da";
-  ctx.fillText(state.message, W / 2, H * 0.44);
-  ctx.font = "700 26px system-ui, sans-serif";
-  ctx.fillText("Score " + state.score + "   ·   Rings " + state.rings + "/" + rings.length +
-               "   ·   Hull " + Math.max(0, Math.round(state.hull)) + "%", W / 2, H * 0.54);
-  ctx.font = "500 20px system-ui, sans-serif";
-  ctx.fillText("Press Space or click to fly it again", W / 2, H * 0.63);
-}
-
-function frame(now) {
-  const dt = Math.min(0.05, (now - (frame.last || now)) / 1000);
-  frame.last = now;
-  update(dt);
-  ctx.save();
-  if (state.shake > 0) {
-    ctx.translate((Math.random() - 0.5) * state.shake * 14,
-                  (Math.random() - 0.5) * state.shake * 10);
-  }
-  drawSky();
-  drawWorld();
+  drawWorld(MISSIONS[game.mission].dusk);
   drawPlane();
-  ctx.restore();
-  drawHud();
-  if (state.mode === "title") drawTitle();
-  if (state.mode === "end") drawEnd();
-  requestAnimationFrame(frame);
+  ctx.fillStyle = "rgba(16,12,32,0.36)";
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = game.landed ? "#bfffc9" : "#ffb0a0";
+  ctx.font = "900 68px Georgia, serif";
+  ctx.fillText(game.landed ? "DOWN SAFE AT EMBER FIELD" : "THE COAST KEEPS THE PLANE", VIEW_W / 2, 210);
+  ctx.fillStyle = "#fff7e8";
+  ctx.font = "700 27px system-ui, sans-serif";
+  ctx.fillText(MISSIONS[game.mission].name + " · rings " + game.ringsHit + " of " + rings.length
+               + " · fuel " + Math.round(game.fuel) + "% · hull " + Math.max(0, Math.round(game.hull)) + "%",
+               VIEW_W / 2, 272);
+  ctx.font = "900 46px ui-monospace, monospace";
+  ctx.fillStyle = "#ffd98f";
+  ctx.fillText("SCORE " + game.score, VIEW_W / 2, 344);
+  const grade = game.landed && game.ringsHit === rings.length ? "A clean sunset run."
+    : game.landed ? "Home, with a story or two in the logbook."
+    : "The lighthouse keeper saw everything. Fly it again.";
+  ctx.font = "600 23px system-ui, sans-serif";
+  ctx.fillStyle = "#fff7e8";
+  ctx.fillText(grade, VIEW_W / 2, 402);
+  ctx.font = "800 23px system-ui, sans-serif";
+  ctx.fillText("Enter / R to fly again · Esc for missions", VIEW_W / 2, 486);
 }
 
-// Screenshot poses: the same scene, staged for the dossier.
-if (shot === "play" || shot === "end") {
-  reset();
-  state.dist = 5200; state.x = -90; state.alt = 470; state.bank = 0.34;
-  state.speed = 142; state.score = 640; state.rings = 4; state.hull = 86;
-  state.timeLeft = 58; state.t = 21;
-  rings.forEach((r, i) => { if (i < 4) r.hit = true; });
-  if (shot === "end") {
-    state.dist = WORLD.length - 2400; state.bank = -0.12; state.alt = 300;
-    state.score = 2380; state.rings = 13; state.hull = 82; state.timeLeft = 24;
-    endFlight(true, "Wheels down on the lit runway, home before dark.");
+function drawWorld(dusk) {
+  ctx.save();
+  if (game.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * game.shake * 14,
+                  (Math.random() - 0.5) * game.shake * 10);
   }
+  drawSky(dusk);
+  drawGround(dusk);
+  drawScenery(dusk);
+  drawRings();
+  ctx.restore();
+}
+
+function resize() {
+  const scale = Math.min(innerWidth / VIEW_W, innerHeight / VIEW_H);
+  canvas.style.width = Math.floor(VIEW_W * scale) + "px";
+  canvas.style.height = Math.floor(VIEW_H * scale) + "px";
+  canvas.style.margin = Math.floor((innerHeight - VIEW_H * scale) / 2) + "px auto";
+}
+addEventListener("resize", resize);
+resize();
+
+buildCourse(game.mission);
+plane.y = 74; plane.z = 260; plane.speed = 58; plane.throttle = 0.68;
+if (shotMode === "play" || shotMode === "end") {
+  resetFlight(1);
+  plane.z = rings[1] ? rings[1].z - 380 : 900;
+  plane.y = rings[1] ? rings[1].y - 8 : 80;
+  plane.x = rings[1] ? rings[1].x - 20 : 0;
+  plane.speed = 64; plane.throttle = 0.74; plane.bank = 0.2; plane.pitch = 0.08;
+  game.ringsHit = 1; game.score = 412; game.fuel = 71;
+  game.message = "Ring 2 ahead — centre it for bonus"; game.messageUntil = 999;
+  if (rings[0]) rings[0].state = "hit";
+  if (shotMode === "end") {
+    game.landed = true; game.ringsHit = 11; game.score = 5218;
+    game.fuel = 34; game.hull = 92; game.screen = "end";
+    plane.z = runwayZ - 980; plane.y = 30; plane.x = 0; plane.bank = 0.05;
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (game.screen === "menu" || shotMode) game.time += dt;
+  if (!shotMode) update(dt);
+  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  if (game.screen === "menu") drawMenu();
+  else if (game.screen === "end") drawEnd();
+  else {
+    drawWorld(MISSIONS[game.mission].dusk);
+    drawPlane();
+    drawHud();
+  }
+  requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 </script>
